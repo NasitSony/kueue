@@ -96,6 +96,10 @@ type WorkloadRetentionPolicy struct {
 	AfterDeactivatedByKueue *time.Duration
 }
 
+type JobRetentionPolicy struct {
+	AfterFinished *time.Duration
+}
+
 // JobReconciler reconciles a GenericJob object
 type JobReconciler struct {
 	workloadSlices               *workloadslicing.Manager
@@ -112,6 +116,7 @@ type JobReconciler struct {
 	annotationsToCopy            sets.Set[string]
 	clock                        clock.Clock
 	workloadRetentionPolicy      WorkloadRetentionPolicy
+	jobRetentionPolicy           JobRetentionPolicy
 	roleTracker                  *roletracker.RoleTracker
 	customLabels                 *metrics.CustomLabels
 }
@@ -146,6 +151,7 @@ type Options struct {
 	Cache                        *schdcache.Cache
 	Clock                        clock.Clock
 	WorkloadRetentionPolicy      WorkloadRetentionPolicy
+	JobRetentionPolicy           JobRetentionPolicy
 	RoleTracker                  *roletracker.RoleTracker
 	CustomLabels                 *metrics.CustomLabels
 	IntegrationManager           *IntegrationManager
@@ -293,6 +299,9 @@ func WithObjectRetentionPolicies(value *configapi.ObjectRetentionPolicies) Optio
 		if value != nil && value.Workloads != nil && value.Workloads.AfterDeactivatedByKueue != nil {
 			o.WorkloadRetentionPolicy.AfterDeactivatedByKueue = &value.Workloads.AfterDeactivatedByKueue.Duration
 		}
+		if value != nil && value.Jobs != nil && value.Jobs.AfterFinished != nil {
+			o.JobRetentionPolicy.AfterFinished = &value.Jobs.AfterFinished.Duration
+		}
 	}
 }
 
@@ -359,6 +368,7 @@ func NewReconciler(
 		annotationsToCopy:            options.AnnotationsToCopy,
 		clock:                        options.Clock,
 		workloadRetentionPolicy:      options.WorkloadRetentionPolicy,
+		jobRetentionPolicy:           options.JobRetentionPolicy,
 		roleTracker:                  options.RoleTracker,
 		customLabels:                 options.CustomLabels,
 	}
@@ -632,13 +642,23 @@ func (r *JobReconciler) syncCustomWorkloadActivation(ctx context.Context, job Ge
 
 func (r *JobReconciler) reconcileFinishedWorkload(ctx context.Context, job GenericJob, wl *kueue.Workload) (done bool, result ctrl.Result, err error) {
 	if wl != nil && workloadfinish.IsFinished(wl) {
+		if err := r.recordFinishedAt(ctx, job.Object(), wl); err != nil {
+			return true, ctrl.Result{}, err
+		}
+
 		if err := r.finalizeJob(ctx, job); err != nil {
 			return true, ctrl.Result{}, err
 		}
 
 		r.record.Eventf(job.Object(), nil, corev1.EventTypeNormal, ReasonFinishedWorkload, "FinishedWorkload",
 			"Workload '%s' is declared finished", workload.Key(wl))
-		return true, ctrl.Result{}, workload.RemoveFinalizer(ctx, r.client, wl)
+
+		if err := workload.RemoveFinalizer(ctx, r.client, wl); err != nil {
+			return true, ctrl.Result{}, err
+		}
+
+		requeueAfter, err := r.handleOwnerAfterFinishedPolicy(ctx, job.Object(), wl)
+		return true, ctrl.Result{RequeueAfter: requeueAfter}, err
 	}
 	return false, ctrl.Result{}, nil
 }
@@ -693,11 +713,20 @@ func (r *JobReconciler) reconcileFinishedJob(ctx context.Context, job GenericJob
 		}
 
 		// Execute job finalization logic
+		// Record the Workload finish time before finalizing the owner.
+		if wl != nil {
+			if err := r.recordFinishedAt(ctx, job.Object(), wl); err != nil {
+				return true, ctrl.Result{}, err
+			}
+		}
+
+		// Execute job finalization logic.
 		if err := r.finalizeJob(ctx, job); err != nil {
 			return true, ctrl.Result{}, err
 		}
 
-		return true, ctrl.Result{}, nil
+		requeueAfter, err := r.handleOwnerAfterFinishedPolicy(ctx, job.Object(), wl)
+		return true, ctrl.Result{RequeueAfter: requeueAfter}, err
 	}
 	return false, ctrl.Result{}, nil
 }
@@ -1043,6 +1072,60 @@ func (r *JobReconciler) handleWorkloadAfterDeactivatedPolicy(ctx context.Context
 
 	log.V(3).Info("Requeuing job for deletion", "requeueAfter", requeueAfter)
 	return requeueAfter, nil
+}
+
+func (r *JobReconciler) shouldHandleDeletionOfFinishedOwner(object client.Object) bool {
+	if !features.Enabled(features.JobOwnerRetentionPolicy) {
+		return false
+	}
+	if r.jobRetentionPolicy.AfterFinished == nil {
+		return false
+	}
+	if !object.GetDeletionTimestamp().IsZero() {
+		return false
+	}
+	_, exists := object.GetAnnotations()[controllerconsts.WorkloadFinishedAtAnnotation]
+	return exists
+}
+
+func (r *JobReconciler) handleOwnerAfterFinishedPolicy(ctx context.Context, object client.Object, wl *kueue.Workload) (time.Duration, error) {
+	if !r.shouldHandleDeletionOfFinishedOwner(object) {
+		return 0, nil
+	}
+
+	// The annotation lives on a user-editable object. While the Workload still
+	// exists it is the authority on whether the work finished, so a stamp that
+	// disagrees with it is ignored.
+	if wl != nil && !workloadfinish.IsFinished(wl) {
+		return 0, nil
+	}
+
+	log := ctrl.LoggerFrom(ctx)
+	stamped, err := time.Parse(time.RFC3339, object.GetAnnotations()[controllerconsts.WorkloadFinishedAtAnnotation])
+	if err != nil {
+		log.V(2).Info("Ignoring owner with an unparseable finish timestamp", "err", err)
+		return 0, nil
+	}
+	if stamped.After(r.clock.Now()) {
+		log.V(2).Info("Ignoring owner with a finish timestamp in the future", "stamped", stamped)
+		return 0, nil
+	}
+
+	requeueAfter := stamped.Add(*r.jobRetentionPolicy.AfterFinished).Sub(r.clock.Now())
+	if requeueAfter > 0 {
+		return requeueAfter, nil
+	}
+
+	uid := object.GetUID()
+	if err := r.client.Delete(ctx, object,
+		client.PropagationPolicy(metav1.DeletePropagationBackground),
+		client.Preconditions{UID: &uid},
+	); err != nil {
+		return 0, client.IgnoreNotFound(err)
+	}
+	r.record.Eventf(object, nil, corev1.EventTypeNormal, ReasonDeleted, "Deleted",
+		"Deleted job: owner retention period expired")
+	return 0, nil
 }
 
 func (r *JobReconciler) recordAdmissionCheckUpdate(wl *kueue.Workload, job GenericJob) {
@@ -2098,6 +2181,57 @@ func (r *JobReconciler) stopJob(ctx context.Context, job GenericJob, wl *kueue.W
 
 	r.record.Eventf(object, nil, corev1.EventTypeNormal, ReasonStopped, "Stopped", api.TruncateEventMessage(eventMsg))
 	return nil
+}
+
+func (r *JobReconciler) recordFinishedAt(
+	ctx context.Context,
+	object client.Object,
+	wl *kueue.Workload,
+) error {
+	if !object.GetDeletionTimestamp().IsZero() {
+		return nil
+	}
+
+	if _, exists := object.GetAnnotations()[controllerconsts.WorkloadFinishedAtAnnotation]; exists {
+		return nil
+	}
+
+	cond := apimeta.FindStatusCondition(
+		wl.Status.Conditions,
+		kueue.WorkloadFinished,
+	)
+
+	if cond == nil {
+		// No finish timestamp is available to record.
+		return nil
+	}
+
+	if cond.Reason != kueue.WorkloadFinishedReasonSucceeded &&
+		cond.Reason != kueue.WorkloadFinishedReasonFailed {
+		return nil
+	}
+
+	err := clientutil.Patch(ctx, r.client, object, func() (bool, error) {
+		if !object.GetDeletionTimestamp().IsZero() {
+			return false, nil
+		}
+
+		annotations := object.GetAnnotations()
+		if _, exists := annotations[controllerconsts.WorkloadFinishedAtAnnotation]; exists {
+			return false, nil
+		}
+
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
+		annotations[controllerconsts.WorkloadFinishedAtAnnotation] =
+			cond.LastTransitionTime.Format(time.RFC3339)
+		object.SetAnnotations(annotations)
+
+		return true, nil
+	}, clientutil.WithRetryOnConflict())
+
+	return err
 }
 
 func (r *JobReconciler) finalizeJob(ctx context.Context, job GenericJob) error {
