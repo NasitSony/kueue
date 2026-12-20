@@ -43,6 +43,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
+	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -289,12 +290,12 @@ func TestRecordFinishedAt(t *testing.T) {
 			finishedReason: kueue.WorkloadSliceReplaced,
 			wantAnnotation: "",
 		},
-		"does not overwrite an existing stamp": {
+		"rewrites a stamp that disagrees with the workload": {
 			jobAnnotations: map[string]string{
 				controllerconsts.WorkloadFinishedAtAnnotation: earlier.Format(time.RFC3339),
 			},
 			finishedReason: kueue.WorkloadFinishedReasonSucceeded,
-			wantAnnotation: earlier.Format(time.RFC3339),
+			wantAnnotation: now.Format(time.RFC3339),
 		},
 		"does not stamp an owner that is being deleted": {
 			finishedReason: kueue.WorkloadFinishedReasonSucceeded,
@@ -505,5 +506,75 @@ func TestRecordFinishedAtPatchFailure(t *testing.T) {
 	}
 	if _, exists := got.Annotations[controllerconsts.WorkloadFinishedAtAnnotation]; exists {
 		t.Error("annotation was set despite the patch failing")
+	}
+}
+
+func TestRecordFinishedAtSkipsPatchWhenStampAgrees(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	now := time.Now().Truncate(time.Second)
+
+	job := testingjob.MakeJob("test-job", "default").UID("test-job").Obj()
+	job.Annotations = map[string]string{
+		controllerconsts.WorkloadFinishedAtAnnotation: now.Format(time.RFC3339),
+	}
+
+	wl := utiltestingapi.MakeWorkload("wl", "default").
+		ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "test-job", "test-job").
+		Obj()
+	apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
+		Type:               kueue.WorkloadFinished,
+		Status:             metav1.ConditionTrue,
+		Reason:             kueue.WorkloadFinishedReasonSucceeded,
+		LastTransitionTime: metav1.NewTime(now),
+	})
+
+	cl := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme).
+		WithObjects(utiltesting.MakeNamespace("default"), job).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+				return errors.New("patch must not be issued when the stamp already agrees")
+			},
+		}).
+		Build()
+
+	reconciler := NewReconciler(cl, &utiltesting.EventRecorder{})
+
+	if err := reconciler.recordFinishedAt(ctx, job, wl); err != nil {
+		t.Errorf("recordFinishedAt: %v", err)
+	}
+}
+
+func TestRecordFinishedAtSkipsPods(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	now := time.Now().Truncate(time.Second)
+
+	pod := testingpod.MakePod("test-pod", "default").UID("test-pod").Obj()
+
+	wl := utiltestingapi.MakeWorkload("wl", "default").
+		ControllerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "test-pod", "test-pod").
+		Obj()
+	apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
+		Type:               kueue.WorkloadFinished,
+		Status:             metav1.ConditionTrue,
+		Reason:             kueue.WorkloadFinishedReasonSucceeded,
+		LastTransitionTime: metav1.NewTime(now),
+	})
+
+	cl := utiltesting.NewClientBuilder(corev1.AddToScheme, kueue.AddToScheme).
+		WithObjects(utiltesting.MakeNamespace("default"), pod).
+		Build()
+
+	reconciler := NewReconciler(cl, &utiltesting.EventRecorder{})
+
+	if err := reconciler.recordFinishedAt(ctx, pod, wl); err != nil {
+		t.Fatalf("recordFinishedAt: %v", err)
+	}
+
+	got := &corev1.Pod{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(pod), got); err != nil {
+		t.Fatalf("getting pod: %v", err)
+	}
+	if _, exists := got.Annotations[controllerconsts.WorkloadFinishedAtAnnotation]; exists {
+		t.Errorf("pod was stamped: %v", got.Annotations)
 	}
 }

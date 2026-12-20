@@ -2405,11 +2405,12 @@ func (r *JobReconciler) recordFinishedAt(
 		return nil
 	}
 
-	if !metav1.IsControlledBy(wl, object) {
+	// Plain Pods are out of scope: see the KEP's Supported integrations section.
+	if _, isPod := object.(*corev1.Pod); isPod {
 		return nil
 	}
 
-	if _, exists := object.GetAnnotations()[controllerconsts.WorkloadFinishedAtAnnotation]; exists {
+	if !metav1.IsControlledBy(wl, object) {
 		return nil
 	}
 
@@ -2428,21 +2429,29 @@ func (r *JobReconciler) recordFinishedAt(
 		return nil
 	}
 
+	// While the Workload exists it is the authority on when the work finished,
+	// so a stamp that disagrees with it is overwritten rather than left in place.
+	// The condition's LastTransitionTime is stable, so this converges rather than
+	// moving the timestamp forward.
+	wantStamp := cond.LastTransitionTime.Format(time.RFC3339)
+	if object.GetAnnotations()[controllerconsts.WorkloadFinishedAtAnnotation] == wantStamp {
+		return nil
+	}
+
 	err := clientutil.Patch(ctx, r.client, object, func() (bool, error) {
 		if !object.GetDeletionTimestamp().IsZero() {
 			return false, nil
 		}
 
 		annotations := object.GetAnnotations()
-		if _, exists := annotations[controllerconsts.WorkloadFinishedAtAnnotation]; exists {
+		if annotations[controllerconsts.WorkloadFinishedAtAnnotation] == wantStamp {
 			return false, nil
 		}
 
 		if annotations == nil {
 			annotations = make(map[string]string)
 		}
-		annotations[controllerconsts.WorkloadFinishedAtAnnotation] =
-			cond.LastTransitionTime.Format(time.RFC3339)
+		annotations[controllerconsts.WorkloadFinishedAtAnnotation] = wantStamp
 		object.SetAnnotations(annotations)
 
 		return true, nil
