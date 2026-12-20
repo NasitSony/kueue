@@ -17,20 +17,32 @@ limitations under the License.
 package jobframework
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
+	testingclock "k8s.io/utils/clock/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
+	controllerconsts "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -243,5 +255,255 @@ func TestGetPodSetsInfoFromStatusCapacityBufferGate(t *testing.T) {
 				t.Errorf("SchedulingGates mismatch (-want,+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestRecordFinishedAt(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	earlier := now.Add(-time.Hour)
+
+	cases := map[string]struct {
+		jobAnnotations map[string]string
+		finishedReason string
+		wantAnnotation string
+		deleting       bool
+		jobLabels      map[string]string
+		ownerRefOnly   bool
+	}{
+		"does not stamp a MultiKueue mirror owner": {
+			jobLabels: map[string]string{
+				kueue.MultiKueueOriginLabel: "origin1",
+			},
+			finishedReason: kueue.WorkloadFinishedReasonSucceeded,
+			wantAnnotation: "",
+		},
+		"stamps when the workload finished with Succeeded": {
+			finishedReason: kueue.WorkloadFinishedReasonSucceeded,
+			wantAnnotation: now.Format(time.RFC3339),
+		},
+		"stamps when the workload finished with Failed": {
+			finishedReason: kueue.WorkloadFinishedReasonFailed,
+			wantAnnotation: now.Format(time.RFC3339),
+		},
+		"does not stamp when the workload was a replaced slice": {
+			finishedReason: kueue.WorkloadSliceReplaced,
+			wantAnnotation: "",
+		},
+		"does not overwrite an existing stamp": {
+			jobAnnotations: map[string]string{
+				controllerconsts.WorkloadFinishedAtAnnotation: earlier.Format(time.RFC3339),
+			},
+			finishedReason: kueue.WorkloadFinishedReasonSucceeded,
+			wantAnnotation: earlier.Format(time.RFC3339),
+		},
+		"does not stamp an owner that is being deleted": {
+			finishedReason: kueue.WorkloadFinishedReasonSucceeded,
+			wantAnnotation: "",
+			deleting:       true,
+		},
+		"does not stamp an owner that does not control the workload": {
+			finishedReason: kueue.WorkloadFinishedReasonSucceeded,
+			ownerRefOnly:   true,
+			wantAnnotation: "",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+
+			job := testingjob.MakeJob("test-job", "default").UID("test-job").Obj()
+			job.Annotations = tc.jobAnnotations
+			job.Labels = tc.jobLabels
+			if tc.deleting {
+				job.Finalizers = []string{"test.kueue.x-k8s.io/hold"}
+				deletedAt := metav1.Now()
+				job.DeletionTimestamp = &deletedAt
+			}
+
+			jobGVK := batchv1.SchemeGroupVersion.WithKind("Job")
+			wlWrapper := utiltestingapi.MakeWorkload("wl", "default")
+			if tc.ownerRefOnly {
+				wlWrapper = wlWrapper.OwnerReference(jobGVK, "test-job", "test-job")
+			} else {
+				wlWrapper = wlWrapper.ControllerReference(jobGVK, "test-job", "test-job")
+			}
+			wl := wlWrapper.Obj()
+			apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
+				Type:               kueue.WorkloadFinished,
+				Status:             metav1.ConditionTrue,
+				Reason:             tc.finishedReason,
+				Message:            "test",
+				LastTransitionTime: metav1.NewTime(now),
+			})
+
+			cl := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme).
+				WithObjects(utiltesting.MakeNamespace("default")).
+				WithObjects(job, wl).
+				Build()
+
+			reconciler := NewReconciler(cl, &utiltesting.EventRecorder{})
+
+			if err := reconciler.recordFinishedAt(ctx, job, wl); err != nil {
+				t.Fatalf("recordFinishedAt: %v", err)
+			}
+
+			got := &batchv1.Job{}
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(job), got); err != nil {
+				t.Fatalf("getting job: %v", err)
+			}
+			if gotAnnotation := got.Annotations[controllerconsts.WorkloadFinishedAtAnnotation]; gotAnnotation != tc.wantAnnotation {
+				t.Errorf("annotation = %q, want %q", gotAnnotation, tc.wantAnnotation)
+			}
+		})
+	}
+}
+func TestHandleOwnerAfterFinishedPolicy(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	finishedAt := now.Add(-2 * time.Hour)
+	oneHour := &configapi.ObjectRetentionPolicies{
+		Jobs: &configapi.JobRetentionPolicy{
+			AfterFinished: &metav1.Duration{Duration: time.Hour},
+		},
+	}
+	stamp := map[string]string{
+		controllerconsts.WorkloadFinishedAtAnnotation: finishedAt.Format(time.RFC3339),
+	}
+
+	cases := map[string]struct {
+		jobAnnotations   map[string]string
+		retention        *configapi.ObjectRetentionPolicies
+		wantDeleted      bool
+		wantRequeue      time.Duration
+		gateEnabled      bool
+		workloadFinished *bool
+	}{
+		"deletes the owner once the retention period has elapsed": {
+			jobAnnotations: stamp,
+			retention:      oneHour,
+			wantDeleted:    true,
+			gateEnabled:    true,
+		},
+		"requeues while the retention period has not elapsed": {
+			jobAnnotations: map[string]string{
+				controllerconsts.WorkloadFinishedAtAnnotation: now.Add(-30 * time.Minute).Format(time.RFC3339),
+			},
+			retention:   oneHour,
+			wantRequeue: 30 * time.Minute,
+			gateEnabled: true,
+		},
+		"does nothing when the owner carries no stamp": {
+			retention:   oneHour,
+			gateEnabled: true,
+		},
+		"does nothing when retention is unset": {
+			jobAnnotations: stamp,
+			gateEnabled:    true,
+		},
+		"does nothing when the feature gate is disabled": {
+			jobAnnotations: stamp,
+			retention:      oneHour,
+			gateEnabled:    false,
+		},
+		"ignores a stamp while the workload is still unfinished": {
+			jobAnnotations:   stamp,
+			retention:        oneHour,
+			gateEnabled:      true,
+			workloadFinished: new(false),
+		},
+		"ignores a finish timestamp in the future": {
+			jobAnnotations: map[string]string{
+				controllerconsts.WorkloadFinishedAtAnnotation: now.Add(time.Hour).Format(time.RFC3339),
+			},
+			retention:   oneHour,
+			gateEnabled: true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.JobOwnerRetentionPolicy: tc.gateEnabled,
+			})
+
+			ctx, _ := utiltesting.ContextWithLog(t)
+
+			job := testingjob.MakeJob("test-job", "default").UID("test-job").Obj()
+			job.Annotations = tc.jobAnnotations
+
+			cl := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme).
+				WithObjects(utiltesting.MakeNamespace("default")).
+				WithObjects(job).
+				Build()
+
+			reconciler := NewReconciler(cl, &utiltesting.EventRecorder{},
+				WithObjectRetentionPolicies(tc.retention),
+				WithClock(testingclock.NewFakeClock(now)),
+			)
+
+			var wl *kueue.Workload
+			if tc.workloadFinished != nil {
+				wl = utiltestingapi.MakeWorkload("wl", "default").Obj()
+				if *tc.workloadFinished {
+					apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
+						Type:   kueue.WorkloadFinished,
+						Status: metav1.ConditionTrue,
+						Reason: kueue.WorkloadFinishedReasonSucceeded,
+					})
+				}
+			}
+
+			gotRequeue, err := reconciler.handleOwnerAfterFinishedPolicy(ctx, job, wl)
+			if err != nil {
+				t.Fatalf("handleOwnerAfterFinishedPolicy: %v", err)
+			}
+
+			got := &batchv1.Job{}
+			getErr := cl.Get(ctx, client.ObjectKeyFromObject(job), got)
+			if gotDeleted := apierrors.IsNotFound(getErr); gotDeleted != tc.wantDeleted {
+				t.Errorf("deleted = %v, want %v", gotDeleted, tc.wantDeleted)
+			}
+			if gotRequeue != tc.wantRequeue {
+				t.Errorf("requeueAfter = %v, want %v", gotRequeue, tc.wantRequeue)
+			}
+		})
+	}
+}
+func TestRecordFinishedAtPatchFailure(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	now := time.Now().Truncate(time.Second)
+
+	job := testingjob.MakeJob("test-job", "default").UID("test-job").Obj()
+
+	wl := utiltestingapi.MakeWorkload("wl", "default").
+		ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "test-job", "test-job").
+		Obj()
+	apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
+		Type:               kueue.WorkloadFinished,
+		Status:             metav1.ConditionTrue,
+		Reason:             kueue.WorkloadFinishedReasonSucceeded,
+		LastTransitionTime: metav1.NewTime(now),
+	})
+
+	cl := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme).
+		WithObjects(utiltesting.MakeNamespace("default"), job).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+				return errors.New("patch rejected")
+			},
+		}).
+		Build()
+
+	reconciler := NewReconciler(cl, &utiltesting.EventRecorder{})
+
+	if err := reconciler.recordFinishedAt(ctx, job, wl); err == nil {
+		t.Error("recordFinishedAt() = nil, want error")
+	}
+
+	got := &batchv1.Job{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(job), got); err != nil {
+		t.Fatalf("getting job: %v", err)
+	}
+	if _, exists := got.Annotations[controllerconsts.WorkloadFinishedAtAnnotation]; exists {
+		t.Error("annotation was set despite the patch failing")
 	}
 }

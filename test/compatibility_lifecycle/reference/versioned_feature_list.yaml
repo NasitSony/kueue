@@ -287,6 +287,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
+- name: JobOwnerRetentionPolicy
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.22"
 - name: JobsWatchWorkloadPriorityClasses
   versionedSpecs:
   - default: true

@@ -6422,6 +6422,7 @@ var _ = ginkgo.Describe("Job controller with ObjectRetentionPolicies", func() {
 		enableWaitForPodsReady  bool
 		afterDeactivatedByKueue *metav1.Duration
 		afterFinished           *metav1.Duration
+		jobsAfterFinished       *metav1.Duration
 
 		ns *corev1.Namespace
 		fl *kueue.ResourceFlavor
@@ -6449,6 +6450,9 @@ var _ = ginkgo.Describe("Job controller with ObjectRetentionPolicies", func() {
 				Workloads: &configapi.WorkloadRetentionPolicy{
 					AfterDeactivatedByKueue: afterDeactivatedByKueue,
 					AfterFinished:           afterFinished,
+				},
+				Jobs: &configapi.JobRetentionPolicy{
+					AfterFinished: jobsAfterFinished,
 				},
 			},
 			WaitForPodsReady: waitForPodsReady,
@@ -6480,6 +6484,7 @@ var _ = ginkgo.Describe("Job controller with ObjectRetentionPolicies", func() {
 
 		afterDeactivatedByKueue = nil
 		afterFinished = nil
+		jobsAfterFinished = nil
 	})
 
 	ginkgo.When("WaitForPodsReady disabled", func() {
@@ -6531,6 +6536,209 @@ var _ = ginkgo.Describe("Job controller with ObjectRetentionPolicies", func() {
 						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), createdJob)).Should(gomega.Succeed())
 						g.Expect(createdJob.GetDeletionTimestamp()).To(gomega.BeNil())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+			})
+		})
+
+		ginkgo.When("tiny owner retention period", func() {
+			ginkgo.BeforeEach(func() {
+				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.JobOwnerRetentionPolicy, true)
+				jobsAfterFinished = &metav1.Duration{Duration: behavioral.TinyTimeout}
+			})
+
+			ginkgo.It("should delete the Job after its Workload finishes", func() {
+				job := testingjob.MakeJob("job", ns.Name).
+					Queue(kueue.LocalQueueName(lq.Name)).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, job)
+
+				wlKey := types.NamespacedName{
+					Name:      workloadjob.GetWorkloadNameForJob(job.Name, job.UID),
+					Namespace: ns.Name,
+				}
+				wl := &kueue.Workload{}
+
+				ginkgo.By("Waiting for the Workload to be created", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("Admitting the Workload", func() {
+					admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cq.Name)).
+						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(fl.Name), "1m").
+							Count(wl.Spec.PodSets[0].Count).
+							Obj()).
+						Obj()
+					integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+					integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, wl)
+				})
+
+				ginkgo.By("Finishing the Job", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						createdJob := &batchv1.Job{}
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), createdJob)).To(gomega.Succeed())
+						now := metav1.Now()
+						createdJob.Status.StartTime = &now
+						createdJob.Status.CompletionTime = &now
+						createdJob.Status.Conditions = append(createdJob.Status.Conditions,
+							batchv1.JobCondition{
+								Type:               batchv1.JobSuccessCriteriaMet,
+								Status:             corev1.ConditionTrue,
+								LastTransitionTime: now,
+							},
+							batchv1.JobCondition{
+								Type:               batchv1.JobComplete,
+								Status:             corev1.ConditionTrue,
+								LastTransitionTime: now,
+							},
+						)
+						g.Expect(k8sClient.Status().Update(ctx, createdJob)).To(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("Checking that the Job is deleted", func() {
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, job, false)
+				})
+			})
+
+			ginkgo.It("should not delete the Job when the Workload finished as a replaced slice", func() {
+				job := testingjob.MakeJob("job", ns.Name).
+					Queue(kueue.LocalQueueName(lq.Name)).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, job)
+
+				wlKey := types.NamespacedName{
+					Name:      workloadjob.GetWorkloadNameForJob(job.Name, job.UID),
+					Namespace: ns.Name,
+				}
+				wl := &kueue.Workload{}
+
+				ginkgo.By("Waiting for the Workload to be created", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("Admitting the Workload", func() {
+					admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cq.Name)).
+						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(fl.Name), "1m").
+							Count(wl.Spec.PodSets[0].Count).
+							Obj()).
+						Obj()
+					integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+					integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, wl)
+				})
+
+				ginkgo.By("Finishing the Workload as a replaced slice", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+						apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
+							Type:    kueue.WorkloadFinished,
+							Status:  metav1.ConditionTrue,
+							Reason:  kueue.WorkloadSliceReplaced,
+							Message: "Replaced to accommodate a new workload slice",
+						})
+						g.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("Checking that the Job is not deleted", func() {
+					createdJob := &batchv1.Job{}
+					gomega.Consistently(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), createdJob)).To(gomega.Succeed())
+					}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+				})
+			})
+
+			ginkgo.It("shouldn't collect an owner whose Workload was deleted before the finish was observed", func() {
+				container := corev1.Container{
+					Name:  "c",
+					Image: "pause",
+				}
+				testingjob.SetContainerDefaults(&container)
+
+				prebuiltWl := utiltestingapi.MakeWorkload("prebuilt-wl", ns.Name).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+						Containers(*container.DeepCopy()).
+						Obj()).
+					Obj()
+				ginkgo.By("Creating a prebuilt Workload", func() {
+					behavioral.MustCreate(ctx, k8sClient, prebuiltWl)
+				})
+
+				job := testingjob.MakeJob("job", ns.Name).
+					Queue(kueue.LocalQueueName(lq.Name)).
+					PrebuiltWorkloadLabel(prebuiltWl.Name).
+					Containers(*container.DeepCopy()).
+					Obj()
+				ginkgo.By("Creating a Job that points at it", func() {
+					behavioral.MustCreate(ctx, k8sClient, job)
+				})
+
+				jobKey := client.ObjectKeyFromObject(job)
+				wlKey := client.ObjectKeyFromObject(prebuiltWl)
+
+				ginkgo.By("Waiting for the Job to take ownership of the in-sync Workload", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						createdWl := &kueue.Workload{}
+						g.Expect(k8sClient.Get(ctx, wlKey, createdWl)).To(gomega.Succeed())
+						g.Expect(metav1.IsControlledBy(createdWl, job)).To(gomega.BeTrue())
+						g.Expect(createdWl.Status.Conditions).NotTo(
+							utiltesting.HaveConditionStatusTrue(kueue.WorkloadFinished))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("Deleting the Workload before the Job finishes", func() {
+					gomega.Expect(k8sClient.Delete(ctx, prebuiltWl)).To(gomega.Succeed())
+					gomega.Eventually(func(g gomega.Gomega) {
+						createdWl := &kueue.Workload{}
+						err := k8sClient.Get(ctx, wlKey, createdWl)
+						if apierrors.IsNotFound(err) {
+							return
+						}
+						g.Expect(err).To(gomega.Succeed())
+						if controllerutil.RemoveFinalizer(createdWl, kueue.ResourceInUseFinalizerName) {
+							g.Expect(client.IgnoreNotFound(k8sClient.Update(ctx, createdWl))).To(gomega.Succeed())
+						}
+						g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, wlKey, createdWl))).To(gomega.BeTrue())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("Completing the Job", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						createdJob := &batchv1.Job{}
+						g.Expect(k8sClient.Get(ctx, jobKey, createdJob)).To(gomega.Succeed())
+						now := metav1.Now()
+						createdJob.Status.StartTime = new(now)
+						createdJob.Status.CompletionTime = new(now)
+						createdJob.Status.Conditions = append(createdJob.Status.Conditions,
+							batchv1.JobCondition{
+								Type:               batchv1.JobSuccessCriteriaMet,
+								Status:             corev1.ConditionTrue,
+								LastProbeTime:      now,
+								LastTransitionTime: now,
+							},
+							batchv1.JobCondition{
+								Type:               batchv1.JobComplete,
+								Status:             corev1.ConditionTrue,
+								LastProbeTime:      now,
+								LastTransitionTime: now,
+							},
+						)
+						g.Expect(k8sClient.Status().Update(ctx, createdJob)).To(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("Checking the Job is never stamped and is not collected", func() {
+					gomega.Consistently(func(g gomega.Gomega) {
+						createdJob := &batchv1.Job{}
+						g.Expect(k8sClient.Get(ctx, jobKey, createdJob)).To(gomega.Succeed())
+						g.Expect(createdJob.Annotations).NotTo(
+							gomega.HaveKey(constants.WorkloadFinishedAtAnnotation))
+					}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 				})
 			})
 		})
