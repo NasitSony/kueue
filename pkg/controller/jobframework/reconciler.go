@@ -705,7 +705,8 @@ func (r *JobReconciler) reconcileFinishedWorkload(ctx context.Context, job Gener
 			return true, ctrl.Result{}, err
 		}
 
-		requeueAfter, err := r.handleOwnerAfterFinishedPolicy(ctx, job.Object(), wl)
+		_, _, ownerFinished := job.Finished(ctx)
+		requeueAfter, err := r.handleOwnerAfterFinishedPolicy(ctx, job.Object(), wl, ownerFinished)
 		return true, ctrl.Result{RequeueAfter: requeueAfter}, err
 	}
 	return false, ctrl.Result{}, nil
@@ -772,7 +773,7 @@ func (r *JobReconciler) reconcileFinishedJob(ctx context.Context, job GenericJob
 			return true, ctrl.Result{}, err
 		}
 
-		requeueAfter, err := r.handleOwnerAfterFinishedPolicy(ctx, job.Object(), wl)
+		requeueAfter, err := r.handleOwnerAfterFinishedPolicy(ctx, job.Object(), wl, true)
 		return true, ctrl.Result{RequeueAfter: requeueAfter}, err
 	}
 	return false, ctrl.Result{}, nil
@@ -1150,6 +1151,18 @@ func (r *JobReconciler) handleWorkloadAfterDeactivatedPolicy(ctx context.Context
 	return requeueAfter, nil
 }
 
+// eligibleForOwnerRetention reports whether this owner is in scope for
+// jobs.afterFinished. See the KEP's Supported integrations section.
+func eligibleForOwnerRetention(object client.Object, wl *kueue.Workload) bool {
+	if _, isMirror := object.GetLabels()[kueue.MultiKueueOriginLabel]; isMirror {
+		return false
+	}
+	if _, isPod := object.(*corev1.Pod); isPod {
+		return false
+	}
+	return wl == nil || metav1.IsControlledBy(wl, object)
+}
+
 func (r *JobReconciler) shouldHandleDeletionOfFinishedOwner(object client.Object) bool {
 	if !features.Enabled(features.JobOwnerRetentionPolicy) {
 		return false
@@ -1157,37 +1170,54 @@ func (r *JobReconciler) shouldHandleDeletionOfFinishedOwner(object client.Object
 	if r.jobRetentionPolicy.AfterFinished == nil {
 		return false
 	}
-	if !object.GetDeletionTimestamp().IsZero() {
-		return false
-	}
-	_, exists := object.GetAnnotations()[controllerconsts.WorkloadFinishedAtAnnotation]
-	return exists
+	return object.GetDeletionTimestamp().IsZero()
 }
 
-func (r *JobReconciler) handleOwnerAfterFinishedPolicy(ctx context.Context, object client.Object, wl *kueue.Workload) (time.Duration, error) {
+// ownerFinished is the owner's own Finished() verdict. It is consulted only
+// once the Workload is gone, since the annotation is trusted only for an owner
+// that reports finished.
+func (r *JobReconciler) handleOwnerAfterFinishedPolicy(ctx context.Context, object client.Object, wl *kueue.Workload, ownerFinished bool) (time.Duration, error) {
 	if !r.shouldHandleDeletionOfFinishedOwner(object) {
 		return 0, nil
 	}
-
-	// The annotation lives on a user-editable object. While the Workload still
-	// exists and has not finished, the work is not done, so any stamp on the
-	// owner is ignored regardless of its value.
-	if wl != nil && !workload.IsFinished(wl) {
+	if !eligibleForOwnerRetention(object, wl) {
 		return 0, nil
 	}
 
 	log := ctrl.LoggerFrom(ctx)
-	stamped, err := time.Parse(time.RFC3339, object.GetAnnotations()[controllerconsts.WorkloadFinishedAtAnnotation])
-	if err != nil {
-		log.V(2).Info("Ignoring owner with an unparseable finish timestamp", "err", err)
-		return 0, nil
-	}
-	if stamped.After(r.clock.Now()) {
-		log.V(2).Info("Ignoring owner with a finish timestamp in the future", "stamped", stamped)
-		return 0, nil
+
+	// While the Workload exists it is the authority on when the work finished.
+	// The annotation is a cache of that fact, read only once the Workload is gone.
+	var finishedAt time.Time
+	if wl != nil {
+		cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadFinished)
+		if cond == nil ||
+			(cond.Reason != kueue.WorkloadFinishedReasonSucceeded &&
+				cond.Reason != kueue.WorkloadFinishedReasonFailed) {
+			return 0, nil
+		}
+		finishedAt = cond.LastTransitionTime.Time
+	} else {
+		if !ownerFinished {
+			return 0, nil
+		}
+		stamp, exists := object.GetAnnotations()[controllerconsts.WorkloadFinishedAtAnnotation]
+		if !exists {
+			return 0, nil
+		}
+		stamped, err := time.Parse(time.RFC3339, stamp)
+		if err != nil {
+			log.V(2).Info("Ignoring owner with an unparseable finish timestamp", "err", err)
+			return 0, nil
+		}
+		if stamped.After(r.clock.Now()) {
+			log.V(2).Info("Ignoring owner with a finish timestamp in the future", "stamped", stamped)
+			return 0, nil
+		}
+		finishedAt = stamped
 	}
 
-	requeueAfter := stamped.Add(*r.jobRetentionPolicy.AfterFinished).Sub(r.clock.Now())
+	requeueAfter := finishedAt.Add(*r.jobRetentionPolicy.AfterFinished).Sub(r.clock.Now())
 	if requeueAfter > 0 {
 		return requeueAfter, nil
 	}
@@ -2397,20 +2427,7 @@ func (r *JobReconciler) recordFinishedAt(
 		return nil
 	}
 
-	// MultiKueue mirror owners are managed by the manager cluster. Stamping them
-	// would let a worker-side retention policy delete a mirror before its terminal
-	// status has synchronized back to the manager, which can cause the completed
-	// job to be dispatched again.
-	if _, isMirror := object.GetLabels()[kueue.MultiKueueOriginLabel]; isMirror {
-		return nil
-	}
-
-	// Plain Pods are out of scope: see the KEP's Supported integrations section.
-	if _, isPod := object.(*corev1.Pod); isPod {
-		return nil
-	}
-
-	if !metav1.IsControlledBy(wl, object) {
+	if !eligibleForOwnerRetention(object, wl) {
 		return nil
 	}
 

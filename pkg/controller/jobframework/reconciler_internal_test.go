@@ -371,30 +371,38 @@ func TestHandleOwnerAfterFinishedPolicy(t *testing.T) {
 	}
 
 	cases := map[string]struct {
-		jobAnnotations   map[string]string
-		retention        *configapi.ObjectRetentionPolicies
-		wantDeleted      bool
-		wantRequeue      time.Duration
-		gateEnabled      bool
-		workloadFinished *bool
+		jobAnnotations map[string]string
+		jobLabels      map[string]string
+		retention      *configapi.ObjectRetentionPolicies
+		wantDeleted    bool
+		wantRequeue    time.Duration
+		gateEnabled    bool
+		ownerFinished  bool
+		// workload selects what is passed to the evaluator: "" for no Workload,
+		// "unfinished" for one with no Finished condition, or a
+		// WorkloadFinished reason for a finished one.
+		workload string
 	}{
 		"deletes the owner once the retention period has elapsed": {
 			jobAnnotations: stamp,
 			retention:      oneHour,
 			wantDeleted:    true,
 			gateEnabled:    true,
+			ownerFinished:  true,
 		},
 		"requeues while the retention period has not elapsed": {
 			jobAnnotations: map[string]string{
 				controllerconsts.WorkloadFinishedAtAnnotation: now.Add(-30 * time.Minute).Format(time.RFC3339),
 			},
-			retention:   oneHour,
-			wantRequeue: 30 * time.Minute,
-			gateEnabled: true,
+			retention:     oneHour,
+			wantRequeue:   30 * time.Minute,
+			gateEnabled:   true,
+			ownerFinished: true,
 		},
 		"does nothing when the owner carries no stamp": {
-			retention:   oneHour,
-			gateEnabled: true,
+			retention:     oneHour,
+			gateEnabled:   true,
+			ownerFinished: true,
 		},
 		"does nothing when retention is unset": {
 			jobAnnotations: stamp,
@@ -406,17 +414,50 @@ func TestHandleOwnerAfterFinishedPolicy(t *testing.T) {
 			gateEnabled:    false,
 		},
 		"ignores a stamp while the workload is still unfinished": {
-			jobAnnotations:   stamp,
-			retention:        oneHour,
-			gateEnabled:      true,
-			workloadFinished: new(false),
+			jobAnnotations: stamp,
+			retention:      oneHour,
+			gateEnabled:    true,
+			workload:       "unfinished",
 		},
 		"ignores a finish timestamp in the future": {
 			jobAnnotations: map[string]string{
 				controllerconsts.WorkloadFinishedAtAnnotation: now.Add(time.Hour).Format(time.RFC3339),
 			},
+			retention:     oneHour,
+			gateEnabled:   true,
+			ownerFinished: true,
+		},
+		"uses the workload's finish time while the workload exists": {
 			retention:   oneHour,
 			gateEnabled: true,
+			workload:    kueue.WorkloadFinishedReasonSucceeded,
+			wantDeleted: true,
+		},
+		"prefers the workload over a tampered future stamp": {
+			jobAnnotations: map[string]string{
+				controllerconsts.WorkloadFinishedAtAnnotation: now.Add(time.Hour).Format(time.RFC3339),
+			},
+			retention:   oneHour,
+			gateEnabled: true,
+			workload:    kueue.WorkloadFinishedReasonSucceeded,
+			wantDeleted: true,
+		},
+		"does nothing when the workload finished for another reason": {
+			jobAnnotations: stamp,
+			retention:      oneHour,
+			gateEnabled:    true,
+			workload:       kueue.WorkloadSliceReplaced,
+		},
+		"does nothing when the workload is gone and the owner is not finished": {
+			jobAnnotations: stamp,
+			retention:      oneHour,
+			gateEnabled:    true,
+		},
+		"does nothing for a MultiKueue mirror owner": {
+			jobLabels:   map[string]string{kueue.MultiKueueOriginLabel: "origin1"},
+			retention:   oneHour,
+			gateEnabled: true,
+			workload:    kueue.WorkloadFinishedReasonSucceeded,
 		},
 	}
 
@@ -430,6 +471,7 @@ func TestHandleOwnerAfterFinishedPolicy(t *testing.T) {
 
 			job := testingjob.MakeJob("test-job", "default").UID("test-job").Obj()
 			job.Annotations = tc.jobAnnotations
+			job.Labels = tc.jobLabels
 
 			cl := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme).
 				WithObjects(utiltesting.MakeNamespace("default")).
@@ -442,18 +484,21 @@ func TestHandleOwnerAfterFinishedPolicy(t *testing.T) {
 			)
 
 			var wl *kueue.Workload
-			if tc.workloadFinished != nil {
-				wl = utiltestingapi.MakeWorkload("wl", "default").Obj()
-				if *tc.workloadFinished {
+			if tc.workload != "" {
+				wl = utiltestingapi.MakeWorkload("wl", "default").
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "test-job", "test-job").
+					Obj()
+				if tc.workload != "unfinished" {
 					apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
-						Type:   kueue.WorkloadFinished,
-						Status: metav1.ConditionTrue,
-						Reason: kueue.WorkloadFinishedReasonSucceeded,
+						Type:               kueue.WorkloadFinished,
+						Status:             metav1.ConditionTrue,
+						Reason:             tc.workload,
+						LastTransitionTime: metav1.NewTime(finishedAt),
 					})
 				}
 			}
 
-			gotRequeue, err := reconciler.handleOwnerAfterFinishedPolicy(ctx, job, wl)
+			gotRequeue, err := reconciler.handleOwnerAfterFinishedPolicy(ctx, job, wl, tc.ownerFinished)
 			if err != nil {
 				t.Fatalf("handleOwnerAfterFinishedPolicy: %v", err)
 			}
