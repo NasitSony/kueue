@@ -262,6 +262,11 @@ func TestGetPodSetsInfoFromStatusCapacityBufferGate(t *testing.T) {
 func TestRecordFinishedAt(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	earlier := now.Add(-time.Hour)
+	oneHour := &configapi.ObjectRetentionPolicies{
+		Jobs: &configapi.JobRetentionPolicy{
+			AfterFinished: &metav1.Duration{Duration: time.Hour},
+		},
+	}
 
 	cases := map[string]struct {
 		jobAnnotations map[string]string
@@ -270,6 +275,8 @@ func TestRecordFinishedAt(t *testing.T) {
 		deleting       bool
 		jobLabels      map[string]string
 		ownerRefOnly   bool
+		gateEnabled    bool
+		retention      *configapi.ObjectRetentionPolicies
 	}{
 		"does not stamp a MultiKueue mirror owner": {
 			jobLabels: map[string]string{
@@ -277,18 +284,26 @@ func TestRecordFinishedAt(t *testing.T) {
 			},
 			finishedReason: kueue.WorkloadFinishedReasonSucceeded,
 			wantAnnotation: "",
+			gateEnabled:    true,
+			retention:      oneHour,
 		},
 		"stamps when the workload finished with Succeeded": {
 			finishedReason: kueue.WorkloadFinishedReasonSucceeded,
 			wantAnnotation: now.Format(time.RFC3339),
+			gateEnabled:    true,
+			retention:      oneHour,
 		},
 		"stamps when the workload finished with Failed": {
 			finishedReason: kueue.WorkloadFinishedReasonFailed,
 			wantAnnotation: now.Format(time.RFC3339),
+			gateEnabled:    true,
+			retention:      oneHour,
 		},
 		"does not stamp when the workload was a replaced slice": {
 			finishedReason: kueue.WorkloadSliceReplaced,
 			wantAnnotation: "",
+			gateEnabled:    true,
+			retention:      oneHour,
 		},
 		"rewrites a stamp that disagrees with the workload": {
 			jobAnnotations: map[string]string{
@@ -296,20 +311,39 @@ func TestRecordFinishedAt(t *testing.T) {
 			},
 			finishedReason: kueue.WorkloadFinishedReasonSucceeded,
 			wantAnnotation: now.Format(time.RFC3339),
+			gateEnabled:    true,
+			retention:      oneHour,
 		},
 		"does not stamp an owner that is being deleted": {
 			finishedReason: kueue.WorkloadFinishedReasonSucceeded,
 			wantAnnotation: "",
 			deleting:       true,
+			gateEnabled:    true,
+			retention:      oneHour,
 		},
 		"does not stamp an owner that does not control the workload": {
 			finishedReason: kueue.WorkloadFinishedReasonSucceeded,
 			ownerRefOnly:   true,
 			wantAnnotation: "",
+			gateEnabled:    true,
+			retention:      oneHour,
+		},
+		"does not stamp when the feature gate is disabled": {
+			retention:      oneHour,
+			finishedReason: kueue.WorkloadFinishedReasonSucceeded,
+			wantAnnotation: "",
+		},
+		"does not stamp when retention is unset": {
+			gateEnabled:    true,
+			finishedReason: kueue.WorkloadFinishedReasonSucceeded,
+			wantAnnotation: "",
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.JobOwnerRetentionPolicy: tc.gateEnabled,
+			})
 			ctx, _ := utiltesting.ContextWithLog(t)
 
 			job := testingjob.MakeJob("test-job", "default").UID("test-job").Obj()
@@ -342,7 +376,9 @@ func TestRecordFinishedAt(t *testing.T) {
 				WithObjects(job, wl).
 				Build()
 
-			reconciler := NewReconciler(cl, &utiltesting.EventRecorder{})
+			reconciler := NewReconciler(cl, &utiltesting.EventRecorder{},
+				WithObjectRetentionPolicies(tc.retention),
+			)
 
 			if err := reconciler.recordFinishedAt(ctx, job, wl); err != nil {
 				t.Fatalf("recordFinishedAt: %v", err)
@@ -515,6 +551,9 @@ func TestHandleOwnerAfterFinishedPolicy(t *testing.T) {
 	}
 }
 func TestRecordFinishedAtPatchFailure(t *testing.T) {
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.JobOwnerRetentionPolicy: true,
+	})
 	ctx, _ := utiltesting.ContextWithLog(t)
 	now := time.Now().Truncate(time.Second)
 
@@ -539,7 +578,13 @@ func TestRecordFinishedAtPatchFailure(t *testing.T) {
 		}).
 		Build()
 
-	reconciler := NewReconciler(cl, &utiltesting.EventRecorder{})
+	reconciler := NewReconciler(cl, &utiltesting.EventRecorder{},
+		WithObjectRetentionPolicies(&configapi.ObjectRetentionPolicies{
+			Jobs: &configapi.JobRetentionPolicy{
+				AfterFinished: &metav1.Duration{Duration: time.Hour},
+			},
+		}),
+	)
 
 	if err := reconciler.recordFinishedAt(ctx, job, wl); err == nil {
 		t.Error("recordFinishedAt() = nil, want error")
@@ -555,6 +600,9 @@ func TestRecordFinishedAtPatchFailure(t *testing.T) {
 }
 
 func TestRecordFinishedAtSkipsPatchWhenStampAgrees(t *testing.T) {
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.JobOwnerRetentionPolicy: true,
+	})
 	ctx, _ := utiltesting.ContextWithLog(t)
 	now := time.Now().Truncate(time.Second)
 
@@ -582,7 +630,13 @@ func TestRecordFinishedAtSkipsPatchWhenStampAgrees(t *testing.T) {
 		}).
 		Build()
 
-	reconciler := NewReconciler(cl, &utiltesting.EventRecorder{})
+	reconciler := NewReconciler(cl, &utiltesting.EventRecorder{},
+		WithObjectRetentionPolicies(&configapi.ObjectRetentionPolicies{
+			Jobs: &configapi.JobRetentionPolicy{
+				AfterFinished: &metav1.Duration{Duration: time.Hour},
+			},
+		}),
+	)
 
 	if err := reconciler.recordFinishedAt(ctx, job, wl); err != nil {
 		t.Errorf("recordFinishedAt: %v", err)
@@ -590,6 +644,9 @@ func TestRecordFinishedAtSkipsPatchWhenStampAgrees(t *testing.T) {
 }
 
 func TestRecordFinishedAtSkipsPods(t *testing.T) {
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.JobOwnerRetentionPolicy: true,
+	})
 	ctx, _ := utiltesting.ContextWithLog(t)
 	now := time.Now().Truncate(time.Second)
 
@@ -609,7 +666,13 @@ func TestRecordFinishedAtSkipsPods(t *testing.T) {
 		WithObjects(utiltesting.MakeNamespace("default"), pod).
 		Build()
 
-	reconciler := NewReconciler(cl, &utiltesting.EventRecorder{})
+	reconciler := NewReconciler(cl, &utiltesting.EventRecorder{},
+		WithObjectRetentionPolicies(&configapi.ObjectRetentionPolicies{
+			Jobs: &configapi.JobRetentionPolicy{
+				AfterFinished: &metav1.Duration{Duration: time.Hour},
+			},
+		}),
+	)
 
 	if err := reconciler.recordFinishedAt(ctx, pod, wl); err != nil {
 		t.Fatalf("recordFinishedAt: %v", err)

@@ -2423,7 +2423,7 @@ func (r *JobReconciler) recordFinishedAt(
 	object client.Object,
 	wl *kueue.Workload,
 ) error {
-	if !object.GetDeletionTimestamp().IsZero() {
+	if !r.shouldHandleDeletionOfFinishedOwner(object) {
 		return nil
 	}
 
