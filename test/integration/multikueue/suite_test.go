@@ -93,8 +93,9 @@ type cluster struct {
 }
 
 type managerSetupOptions struct {
-	resourceFormatter *resources.ResourceFormatter
-	cacheSink         func(*schdcache.Cache)
+	resourceFormatter       *resources.ResourceFormatter
+	cacheSink               func(*schdcache.Cache)
+	objectRetentionPolicies *config.ObjectRetentionPolicies
 }
 
 type managerSetupOptionsKey struct{}
@@ -236,6 +237,9 @@ func setupManager(ctx context.Context, mgr manager.Manager) *jobframework.Integr
 		jobframework.WithIntegrationManager(integrationManager),
 		jobframework.WithCache(cCache),
 		jobframework.WithQueues(queues),
+	}
+	if options.objectRetentionPolicies != nil {
+		jobOptions = append(jobOptions, jobframework.WithObjectRetentionPolicies(options.objectRetentionPolicies))
 	}
 	for _, frameworkName := range []string{
 		workloadjob.FrameworkName,

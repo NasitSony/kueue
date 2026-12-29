@@ -26,6 +26,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,8 +38,10 @@ import (
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	constants "sigs.k8s.io/kueue/pkg/controller/constants"
 	workloadjob "sigs.k8s.io/kueue/pkg/controller/jobs/job"
 	workloadjobset "sigs.k8s.io/kueue/pkg/controller/jobs/jobset"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -1877,6 +1880,145 @@ var _ = ginkgo.Describe("MultiKueue Job readmission", ginkgo.Label("area:multiku
 			ginkgo.By("the worker2 wl is removed since the local one no longer has a reservation", func() {
 				waitForRemoteWorkloadToBeDeleted(worker2TestCluster.ctx, worker2TestCluster.client, wlLookupKey, "worker2", behavioral.LongTimeout)
 			})
+		})
+	})
+})
+
+var _ = ginkgo.Describe("MultiKueue Job owner retention", ginkgo.Label("area:multikueue", "feature:multikueue"), ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
+	// Measured from the Workload's Finished condition, so it has to outlast
+	// everything this spec does between that condition appearing and the
+	// Workload being deleted. A shorter period would let the Workload path
+	// collect the Job before the stamp is ever read.
+	const jobOwnerRetention = 10 * time.Second
+
+	var f *multiKueueFixture
+
+	ginkgo.BeforeAll(func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.JobOwnerRetentionPolicy, true)
+		managerTestCluster.fwk.StartManagerForSpec(managerTestCluster.ctx, managerTestCluster.cfg, func(ctx context.Context, mgr manager.Manager) {
+			ctx = context.WithValue(ctx, managerSetupOptionsKey{}, managerSetupOptions{
+				objectRetentionPolicies: &config.ObjectRetentionPolicies{
+					Jobs: &config.JobRetentionPolicy{
+						AfterFinished: &metav1.Duration{Duration: jobOwnerRetention},
+					},
+				},
+			})
+			managerAndMultiKueueSetup(ctx, mgr, 2*time.Second, defaultEnabledIntegrations, config.MultiKueueDispatcherModeAllAtOnce)
+		})
+	})
+
+	ginkgo.BeforeEach(func() {
+		f = setupMultiKueueFixture()
+	})
+
+	ginkgo.AfterEach(func() {
+		f.teardown()
+	})
+
+	ginkgo.It("Should collect a finished job from its stamp after the workload is gone", func() {
+		ginkgo.By("waiting for both worker clusters to be connected", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				for _, mkc := range []*kueue.MultiKueueCluster{f.workerCluster1, f.workerCluster2} {
+					cluster := &kueue.MultiKueueCluster{}
+					g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(mkc), cluster)).To(gomega.Succeed())
+					g.Expect(cluster.Status.Conditions).To(utiltesting.HaveConditionStatusTrue(kueue.MultiKueueClusterActive))
+				}
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		job := testingjob.MakeJob("job", f.managerNs.Name).
+			Queue(kueue.LocalQueueName(f.managerLq.Name)).
+			Obj()
+		behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, job)
+
+		jobKey := client.ObjectKeyFromObject(job)
+		wlLookupKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: f.managerNs.Name}
+
+		ginkgo.By("admitting the workload on the manager", func() {
+			admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj()).
+				Obj()
+			integration.SetQuotaReservation(managerTestCluster.ctx, managerTestCluster.client, wlLookupKey, admission)
+		})
+
+		ginkgo.By("admitting the workload on worker1", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				remoteWl := &kueue.Workload{}
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlLookupKey, remoteWl)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj()).
+				Obj()
+			integration.SetQuotaReservation(worker1TestCluster.ctx, worker1TestCluster.client, wlLookupKey, admission)
+		})
+
+		finishJobReason := "Job finished successfully"
+		ginkgo.By("finishing the worker job", func() {
+			now := metav1.Now()
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJob := batchv1.Job{}
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, jobKey, &createdJob)).To(gomega.Succeed())
+				createdJob.Status.Conditions = append(createdJob.Status.Conditions,
+					batchv1.JobCondition{
+						Type:               batchv1.JobSuccessCriteriaMet,
+						Status:             corev1.ConditionTrue,
+						LastProbeTime:      now,
+						LastTransitionTime: now,
+						Message:            "Reached expected number of succeeded pods",
+					},
+					batchv1.JobCondition{
+						Type:               batchv1.JobComplete,
+						Status:             corev1.ConditionTrue,
+						LastProbeTime:      now,
+						LastTransitionTime: now,
+						Message:            finishJobReason,
+					})
+				createdJob.Status.Succeeded = 1
+				createdJob.Status.StartTime = new(now)
+				createdJob.Status.CompletionTime = new(now)
+				g.Expect(worker1TestCluster.client.Status().Update(worker1TestCluster.ctx, &createdJob)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			waitForWorkloadToFinishAndRemoteWorkloadToBeDeleted(wlLookupKey, finishJobReason)
+		})
+
+		ginkgo.By("waiting for the manager job to carry the finish stamp", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				managerJob := &batchv1.Job{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, jobKey, managerJob)).To(gomega.Succeed())
+				g.Expect(managerJob.Annotations).To(gomega.HaveKey(constants.WorkloadFinishedAtAnnotation))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("deleting the manager workload so only the stamp remains", func() {
+			managerWl := &kueue.Workload{}
+			gomega.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, managerWl)).To(gomega.Succeed())
+			gomega.Expect(managerTestCluster.client.Delete(managerTestCluster.ctx, managerWl)).To(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdWl := &kueue.Workload{}
+				err := managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, createdWl)
+				if apierrors.IsNotFound(err) {
+					return
+				}
+				g.Expect(err).To(gomega.Succeed())
+				if controllerutil.RemoveFinalizer(createdWl, kueue.ResourceInUseFinalizerName) {
+					g.Expect(client.IgnoreNotFound(managerTestCluster.client.Update(managerTestCluster.ctx, createdWl))).To(gomega.Succeed())
+				}
+				g.Expect(apierrors.IsNotFound(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, createdWl))).To(gomega.BeTrue())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("collecting the job once the retention period elapses", func() {
+			// Guards the spec against proving nothing: if the retention period had
+			// already elapsed while the Workload existed, the Job would be gone by
+			// now and the assertion below would pass without the stamp being read.
+			managerJob := &batchv1.Job{}
+			gomega.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, jobKey, managerJob)).To(gomega.Succeed())
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, jobKey, managerJob)).To(utiltesting.BeNotFoundError())
+			}, jobOwnerRetention+behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
 })
